@@ -1,0 +1,26 @@
+name: vyasa
+
+services:
+  vyasa:
+    build: .
+    env_file: .env
+    volumes:
+      - ./config.yaml:/config/config.yaml:ro
+      - vyasa-data:/data
+    restart: unless-stopped
+
+  # Optional self-hosted OpenViking, using the official image. Uncomment, provide its
+  # server configuration as described in the OpenViking docs, and point
+  # openviking.url in config.yaml at http://openviking:1933.
+  # openviking:
+  #   image: ghcr.io/volcengine/openviking:latest
+  #   env_file: .env
+  #   ports:
+  #     - "1933:1933"
+  #   volumes:
+  #     - openviking-data:/app/.openviking
+  #   restart: unless-stopped
+
+volumes:
+  vyasa-data:
+  # openviking-data:

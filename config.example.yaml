@@ -1,0 +1,135 @@
+# Vyasa configuration example.
+#
+# Copy to config.yaml (default location /config/config.yaml, or set VYASA_CONFIG).
+# Secrets are NEVER stored here: each section names an environment variable that
+# holds the secret (token_env, api_key_env). Any setting can be overridden with an
+# env var: prefix VYASA_, nested keys joined with "__", e.g. VYASA_LLM__MODEL=openai/gpt-4o.
+# Unknown keys are rejected.
+
+gitlab:
+  # Base URL of the GitLab instance (self-hosted works too).
+  url: https://gitlab.com
+  # Env var holding a GitLab token with read_api + read_repository scopes.
+  token_env: GITLAB_TOKEN
+  # Groups are walked recursively (subgroups included). Full paths.
+  groups:
+    - my-org/platform
+    - my-org/products
+  # Explicit repos, full path_with_namespace. Added on top of discovered groups.
+  repos:
+    - my-org/tools/internal-cli
+    - legacy/billing-service
+  # fnmatch globs matched against path_with_namespace.
+  exclude_repos:
+    - "my-org/sandbox/*"
+    - "*/archive-*"
+  skip_archived: true
+  skip_forks: true
+  # Repos with no commits are skipped.
+  skip_empty: true
+  request_timeout: 30.0
+  # Shallow clone depth. Incremental updates fetch more history as needed.
+  clone_depth: 1
+  # Passed to git as --filter=blob:limit=<size>; larger blobs are not downloaded.
+  max_blob_size: 1m
+
+ignore:
+  # Replaces the built-in defaults entirely. Leave commented to keep the defaults.
+  # patterns:
+  #   - node_modules
+  # Appended to the built-in defaults (use this to extend without restating them).
+  extra_patterns:
+    - "*.snap"
+    - "generated/"
+    - "docs/archive/**"
+    - "*.pb.go"
+
+digest:
+  # Token budget for the whole repo digest sent to the LLM.
+  input_token_budget: 60000
+  # Files larger than this are never read in full.
+  max_file_bytes: 200000
+  # When over budget, tiered files are truncated to this many lines.
+  max_lines_per_file: 400
+  # "treesitter": list top-level symbols per source file. "none": paths only.
+  outline_mode: treesitter
+  tree_max_depth: 6
+  tree_max_entries_per_dir: 30
+  # When false, test files are listed by path but their contents are not included.
+  include_tests: false
+
+llm:
+  # Any OpenAI-compatible endpoint.
+  base_url: https://openrouter.ai/api/v1
+  # Env var holding the API key.
+  api_key_env: LLM_API_KEY
+  model: anthropic/claude-sonnet-4.5
+  # none omits the reasoning field entirely (provider default); low | medium | high set it.
+  reasoning_effort: low
+  # openrouter: {"reasoning": {"effort": ...}}  |  openai: {"reasoning_effort": ...}
+  reasoning_style: openrouter
+  max_output_tokens: 8000
+  # Set to null to omit the temperature parameter (some reasoning models require it).
+  temperature: 0.2
+  request_timeout: 600.0
+  max_retries: 4
+  # Extra HTTP headers, e.g. OpenRouter attribution.
+  extra_headers:
+    HTTP-Referer: https://vyasa.local
+    X-Title: Vyasa
+  # Merged into the JSON request body as-is.
+  extra_body: {}
+
+skill:
+  # null: use the bundled skill. Otherwise a directory with SKILL.md (full ingest) and
+  # UPDATE.md (incremental ingest); a missing UPDATE.md falls back to the bundled one.
+  # Mount it into the container, e.g. ./skill:/config/skill:ro, then set path below.
+  path: null
+  # path: /config/skill
+
+openviking:
+  url: http://openviking:1933
+  # Env var holding the OpenViking API key. Empty string means no auth header.
+  api_key_env: OPENVIKING_API_KEY
+  # Repos are uploaded under <prefix>/<group path>/<repo>/.
+  prefix: viking://resources/repos
+  # semantic -> semantic_and_vectors, vector -> vectors_only
+  processing_mode: semantic
+  # Optional headers for trusted/dev modes.
+  account: null
+  user: null
+  request_timeout: 120.0
+  task_poll_interval: 3.0
+  task_timeout: 1800.0
+  # Delete OpenViking entries of repos that are no longer discovered or are archived.
+  delete_removed: false
+
+incremental:
+  enabled: true
+  # If more than this fraction of files changed, do a full re-summary instead.
+  max_changed_files_ratio: 0.3
+  # Diffs larger than this many tokens are trimmed (and flagged as truncated).
+  max_diff_tokens: 30000
+  # Force a full refresh after this many incremental runs.
+  full_refresh_every: 10
+  # Force a full refresh when the last full run is older than this many days.
+  full_refresh_max_age_days: 30
+  # Include the previous summary in full runs as well (costs more tokens).
+  feed_previous_on_full: false
+
+schedule:
+  # Accepts "90s", "30m", "6h", "1d", or an integer number of seconds.
+  interval: 6h
+  # Parallel repo workers.
+  concurrency: 4
+  run_on_start: true
+
+state:
+  # SQLite database at <data_dir>/vyasa.db, clones under <data_dir>/work.
+  data_dir: /data
+
+logging:
+  # DEBUG | INFO | WARNING | ERROR
+  level: INFO
+  # true: JSON lines. false: human-readable console output.
+  json: true
