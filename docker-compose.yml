@@ -2,6 +2,7 @@ name: vyasa
 
 services:
   vyasa:
+    image: ghcr.io/amirdaaee/vyasa:latest
     build: .
     env_file: .env
     volumes:
