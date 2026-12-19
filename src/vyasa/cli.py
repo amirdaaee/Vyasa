@@ -44,6 +44,19 @@ def _build_parser() -> argparse.ArgumentParser:
     commands.add_parser("status", help="show recent runs and tracked repositories")
     commands.add_parser("check", help="validate configuration and reach external services")
 
+    refresh = commands.add_parser(
+        "refresh", help="force a full refresh of repositories on the next cycle"
+    )
+    target = refresh.add_mutually_exclusive_group(required=True)
+    target.add_argument("--all", action="store_true", help="every tracked repository")
+    target.add_argument(
+        "repos",
+        nargs="*",
+        default=[],
+        metavar="REPO",
+        help="repository path (group/repo), group path (all repos below it) or project id",
+    )
+
     health = commands.add_parser("healthcheck", help="exit 0 when the heartbeat is fresh")
     health.add_argument(
         "--max-age",
@@ -110,6 +123,9 @@ def _cmd_status(settings: Settings) -> int:
     counts = Counter(state.last_status or "pending" for state in states)
     for status, count in sorted(counts.items()):
         print(f"  {status}: {count}")
+    refresh = sum(state.refresh_requested for state in states)
+    if refresh:
+        print(f"Full refresh requested: {refresh}")
     print(f"Total LLM cost: ${sum(state.total_cost_usd for state in states):.4f}")
 
     print(f"Pending batch jobs: {len(pending)}")
@@ -125,6 +141,38 @@ def _cmd_status(settings: Settings) -> int:
         if state.last_status == "error":
             error = (state.last_error or "")[:MAX_ERROR_PREVIEW]
             print(f"  error: {state.path_with_namespace}: {error}")
+    return EXIT_OK
+
+
+def _cmd_refresh(settings: Settings, all_repos: bool, targets: list[str]) -> int:
+    store = StateStore(settings.state.db_path)
+    try:
+        if all_repos:
+            count = store.request_refresh()
+            print(f"full refresh requested for {count} repositories")
+            return EXIT_OK
+        states = store.all()
+        selected: set[int] = set()
+        unknown: list[str] = []
+        for target in targets:
+            name = target.strip("/")
+            matches = {
+                s.project_id
+                for s in states
+                if str(s.project_id) == name
+                or s.path_with_namespace == name
+                or s.path_with_namespace.startswith(name + "/")
+            }
+            if not matches:
+                unknown.append(target)
+            selected |= matches
+        if unknown:
+            print(f"not tracked: {', '.join(unknown)}", file=sys.stderr)
+            return EXIT_FAILED
+        count = store.request_refresh(sorted(selected))
+    finally:
+        store.close()
+    print(f"full refresh requested for {count} repositories")
     return EXIT_OK
 
 
@@ -221,6 +269,8 @@ def main(argv: list[str] | None = None) -> int:
         if command == "check":
             setup_logging(settings.logging)
             return _cmd_check(settings)
+        if command == "refresh":
+            return _cmd_refresh(settings, args.all, args.repos)
         if command == "healthcheck":
             return _cmd_healthcheck(settings, args.max_age)
         return _cmd_render_skill(settings, args.mode)

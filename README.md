@@ -281,6 +281,10 @@ vyasa [--config PATH] [COMMAND]
 run [--once]          run the scheduler (default); --once runs one cycle and exits
 status                recent runs, tracked repos, errors and LLM cost
 check                 validate config, skill, secrets, GitLab and OpenViking
+refresh (--all | REPO...)
+                      full refresh on the next cycle, even if HEAD is unchanged;
+                      REPO is a repo path, a group path (all repos below it) or a
+                      project id; works while the service is running
 healthcheck [--max-age SECONDS]
                       exit 0 when the heartbeat is fresh (default max age 300)
 render-skill [--mode full|update]

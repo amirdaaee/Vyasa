@@ -158,3 +158,26 @@ def test_remove_tree_handles_read_only_files_and_missing(tmp_path: Path) -> None
     remove_tree(target)
     assert not target.exists()
     remove_tree(target)
+
+
+async def test_checkout_sends_auth_for_lazy_blob_fetch(
+    upstream: tuple[Path, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vyasa.repos import ops
+
+    calls: list[tuple[list[str], dict[str, str] | None]] = []
+    real = ops.run_git
+
+    async def spy(args: list[str], **kwargs: object) -> str:
+        calls.append((args, kwargs.get("env")))  # type: ignore[arg-type]
+        return await real(args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ops, "run_git", spy)
+    bare, _ = upstream
+    await clone_repo(
+        make_repo(bare), tmp_path / "dest", make_settings(monkeypatch), IgnoreMatcher([])
+    )
+
+    needs_auth = [env for args, env in calls if args[0] in {"fetch", "sparse-checkout", "checkout"}]
+    assert len(needs_auth) == 3
+    assert all(env and "Authorization" in env["GIT_CONFIG_VALUE_0"] for env in needs_auth)

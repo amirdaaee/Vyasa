@@ -271,3 +271,58 @@ def test_check_reports_sync_mode(
     cli.main(["--config", str(config), "check"])
 
     assert "[ok] llm mode: sync" in capsys.readouterr().out
+
+
+def _tracked(store: StateStore, project_id: int, path: str) -> None:
+    store.save(
+        RepoState(
+            project_id=project_id,
+            path_with_namespace=path,
+            last_sha="abc",
+            skill_hash=None,
+            model_hash=None,
+            sections={},
+            last_full_at=None,
+            incremental_count=0,
+            last_ingested_at=None,
+            last_status="ok",
+            last_error=None,
+            ov_uri=None,
+        )
+    )
+
+
+def test_refresh_marks_selected_repos(tmp_path: Path, capsys: Any) -> None:
+    data = tmp_path / "data"
+    store = StateStore(data / "vyasa.db")
+    _tracked(store, 1, "grp/sub/a")
+    _tracked(store, 2, "grp/sub/b")
+    _tracked(store, 3, "other/c")
+    _tracked(store, 4, "grp/subway")
+    store.close()
+    config = write_config(tmp_path / "config.yaml", data)
+
+    assert cli.main(["--config", str(config), "refresh", "grp/sub", "3"]) == cli.EXIT_OK
+    assert "requested for 3 repositories" in capsys.readouterr().out
+
+    store = StateStore(data / "vyasa.db")
+    flagged = {s.project_id for s in store.all() if s.refresh_requested}
+    store.close()
+    assert flagged == {1, 2, 3}
+
+    assert cli.main(["--config", str(config), "status"]) == cli.EXIT_OK
+    assert "Full refresh requested: 3" in capsys.readouterr().out
+
+
+def test_refresh_all_and_unknown(tmp_path: Path, capsys: Any) -> None:
+    data = tmp_path / "data"
+    store = StateStore(data / "vyasa.db")
+    _tracked(store, 1, "grp/a")
+    _tracked(store, 2, "grp/b")
+    store.close()
+    config = write_config(tmp_path / "config.yaml", data)
+
+    assert cli.main(["--config", str(config), "refresh", "nope/x"]) == cli.EXIT_FAILED
+    assert "not tracked: nope/x" in capsys.readouterr().err
+    assert cli.main(["--config", str(config), "refresh", "--all"]) == cli.EXIT_OK
+    assert "requested for 2 repositories" in capsys.readouterr().out

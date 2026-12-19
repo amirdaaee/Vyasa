@@ -8,7 +8,7 @@ from typing import Any
 
 from vyasa.models import Repo, RepoState
 
-_STATE_COLUMNS = [f.name for f in fields(RepoState)]
+_STATE_COLUMNS = [f.name for f in fields(RepoState) if f.name != "refresh_requested"]
 
 _MIGRATIONS = [
     """
@@ -62,6 +62,9 @@ _MIGRATIONS = [
         status TEXT NOT NULL
     );
     ALTER TABLE runs ADD COLUMN submitted INTEGER NOT NULL DEFAULT 0;
+    """,
+    """
+    ALTER TABLE repo_state ADD COLUMN refresh_requested INTEGER NOT NULL DEFAULT 0;
     """,
 ]
 
@@ -126,6 +129,7 @@ class StateStore:
 
     def save(self, state: RepoState) -> None:
         values = asdict(state)
+        values.pop("refresh_requested")
         values["sections"] = json.dumps(values["sections"])
         columns = ", ".join(_STATE_COLUMNS)
         placeholders = ", ".join("?" for _ in _STATE_COLUMNS)
@@ -145,6 +149,24 @@ class StateStore:
     def delete(self, project_id: int) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM repo_state WHERE project_id = ?", (project_id,))
+
+    def request_refresh(self, project_ids: list[int] | None = None) -> int:
+        """Flag repos for a full refresh on the next cycle; None flags every tracked repo."""
+        with self._lock:
+            if project_ids is None:
+                cursor = self._conn.execute("UPDATE repo_state SET refresh_requested = 1")
+            else:
+                cursor = self._conn.executemany(
+                    "UPDATE repo_state SET refresh_requested = 1 WHERE project_id = ?",
+                    [(pid,) for pid in project_ids],
+                )
+        return cursor.rowcount
+
+    def clear_refresh(self, project_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE repo_state SET refresh_requested = 0 WHERE project_id = ?", (project_id,)
+            )
 
     def save_pending(self, job: PendingJob) -> None:
         values = {
@@ -223,6 +245,7 @@ class StateStore:
 def _state_from_row(row: sqlite3.Row) -> RepoState:
     data = dict(row)
     data["sections"] = json.loads(data["sections"])
+    data["refresh_requested"] = bool(data.get("refresh_requested", 0))
     return RepoState(**data)
 
 

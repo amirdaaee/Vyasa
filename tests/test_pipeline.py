@@ -400,3 +400,17 @@ async def test_custom_skill_path_loads(env: Env, tmp_path: Path) -> None:
     assert skill.name == "custom"
     assert skill.full_prompt.startswith("Custom instructions.")
     assert skill.hash != load_skill(None).hash
+
+
+async def test_refresh_request_forces_full_on_unchanged_head(env: Env) -> None:
+    await env.pipeline().process_repo(env.repo)
+    env.store.request_refresh([PID])
+
+    result = await env.pipeline().process_repo(env.repo)
+
+    assert result.outcome is Outcome.FULL
+    assert len(env.llm_calls) == 2
+    state = env.store.get(PID)
+    assert state is not None
+    assert state.refresh_requested is False
+    assert (await env.pipeline().process_repo(env.repo)).outcome is Outcome.SKIPPED

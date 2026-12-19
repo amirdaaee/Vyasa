@@ -316,6 +316,7 @@ class Pipeline:
         if (
             state is not None
             and same_config
+            and not state.refresh_requested
             and state.last_sha == sha
             and state.last_status in OK_STATUSES
         ):
@@ -349,6 +350,8 @@ class Pipeline:
             return "no previous summary"
         if not same_config:
             return "skill or model changed"
+        if state.refresh_requested:
+            return "refresh requested"
         if state.last_sha == sha:
             return "previous attempt failed at this sha"
         if state.incremental_count >= cfg.full_refresh_every:
@@ -531,6 +534,8 @@ class Pipeline:
             ov_uri=uri,
         )
         self._store.save(saved)
+        if full:
+            self._store.clear_refresh(repo.project_id)
         bound.info("repo_published", mode=mode.value, uri=uri, files=len(files))
 
     def _finish_no_changes(

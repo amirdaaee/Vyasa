@@ -85,3 +85,5 @@ class RepoState:
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
     total_cost_usd: float = 0.0
+    # Set by `vyasa refresh`; owned by StateStore.request_refresh/clear_refresh, not save().
+    refresh_requested: bool = False

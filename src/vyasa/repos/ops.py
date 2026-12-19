@@ -134,8 +134,9 @@ async def _clone(
         )
 
     lines = "\n".join(ignore.sparse_checkout_lines()) + "\n"
-    await git(["sparse-checkout", "set", "--no-cone", "--stdin"], input=lines)
-    await git(["checkout", "-q", "--detach", "FETCH_HEAD"])
+    # Partial clone: checkout lazily fetches filtered blobs, so it needs auth too.
+    await git(["sparse-checkout", "set", "--no-cone", "--stdin"], env=auth_env, input=lines)
+    await git(["checkout", "-q", "--detach", "FETCH_HEAD"], env=auth_env)
     return (await git(["rev-parse", "HEAD"])).strip()
 
 

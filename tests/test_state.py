@@ -43,7 +43,7 @@ def test_creates_parent_dirs_and_wal_mode(tmp_path: Path) -> None:
     try:
         assert db.is_file()
         assert s._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-        assert s._conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert s._conn.execute("PRAGMA user_version").fetchone()[0] == 3
     finally:
         s.close()
 
@@ -147,7 +147,7 @@ def test_reopen_persists_and_does_not_remigrate(tmp_path: Path) -> None:
         assert loaded is not None
         assert loaded.sections["overview"] == "Hello"
         assert second.last_runs()[0]["id"] == run_id
-        assert second._conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert second._conn.execute("PRAGMA user_version").fetchone()[0] == 3
     finally:
         second.close()
 
@@ -235,7 +235,7 @@ def test_v1_database_upgrades_and_keeps_data(tmp_path: Path) -> None:
 
     s = StateStore(db)
     try:
-        assert s._conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert s._conn.execute("PRAGMA user_version").fetchone()[0] == 3
         assert s.get(7) is not None
         assert s.pending_batches() == []
         run_id = s.start_run()
@@ -264,3 +264,18 @@ def test_pending_custom_id_is_unique(store: StateStore) -> None:
     store.save_pending(make_pending(1))
     with pytest.raises(sqlite3.IntegrityError):
         store.save_pending(make_pending(2, custom_id="1:abc123"))
+
+
+def test_refresh_request_survives_save_and_clears(store: StateStore) -> None:
+    store.save(make_state(1))
+    store.save(make_state(2))
+
+    assert store.request_refresh([1]) == 1
+    store.save(make_state(1, last_sha="def456"))
+    assert store.get(1).refresh_requested is True
+    assert store.get(2).refresh_requested is False
+
+    store.clear_refresh(1)
+    assert store.get(1).refresh_requested is False
+    assert store.request_refresh() == 2
+    assert all(s.refresh_requested for s in store.all())
