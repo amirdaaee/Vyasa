@@ -10,6 +10,7 @@ from typing import Any
 from vyasa.config import Settings
 from vyasa.errors import GitLabError, LLMError, VyasaError
 from vyasa.llm import LLMClient, Skill, build_full_messages, build_update_messages
+from vyasa.llm.client import build_body
 from vyasa.log import get_logger
 from vyasa.memory import OpenVikingClient
 from vyasa.models import ChangeSet, LLMResult, Repo, RepoState
@@ -24,7 +25,7 @@ from vyasa.processor import (
     walk_repo,
 )
 from vyasa.repos import GitLabClient, IgnoreMatcher, clone_repo, remove_tree
-from vyasa.state import StateStore
+from vyasa.state import PendingJob, StateStore
 
 UNKNOWN_SECTION = "Unknown — not evident from the digest."
 OK_STATUSES = ("ok", "no_changes")
@@ -54,6 +55,22 @@ class RepoResult:
     cost_usd: float = 0.0
     error: str | None = None
     duration_s: float = 0.0
+
+
+@dataclass(slots=True)
+class PreparedRequest:
+    repo: Repo
+    mode: Outcome
+    sha: str
+    from_sha: str | None
+    system: str
+    user: str
+    languages: dict[str, float]
+    skill_hash: str
+    model_hash: str
+    digest_tokens: int = 0
+    digest_files: int = 0
+    digest_truncated: bool = False
 
 
 @dataclass(slots=True)
@@ -133,28 +150,88 @@ class Pipeline:
 
     async def process_repo(self, repo: Repo) -> RepoResult:
         started = time.monotonic()
+        prepared = await self.prepare(repo, started=started)
+        if isinstance(prepared, RepoResult):
+            return prepared
+        return await self.run(prepared, started=started)
+
+    async def prepare(
+        self, repo: Repo, *, started: float | None = None
+    ) -> PreparedRequest | RepoResult:
+        started = time.monotonic() if started is None else started
         progress = _Progress()
         bound = log.bind(repo=repo.path_with_namespace, project_id=repo.project_id)
         try:
-            outcome = await self._ingest(repo, progress, bound)
+            prepared = await self._prepare(repo, progress, bound)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            message = f"{type(exc).__name__}: {exc}"[:MAX_ERROR_CHARS]
-            bound.error("repo_failed", error=message, exc_info=not isinstance(exc, VyasaError))
-            self._record_error(repo, message, progress, bound)
-            return self._result(repo, Outcome.ERROR, progress, started, message)
-        elapsed = round(time.monotonic() - started, 2)
-        bound.info(
-            "repo_done",
-            outcome=outcome.value,
-            sha=(progress.sha or "")[:12],
-            prompt_tokens=progress.prompt_tokens,
-            completion_tokens=progress.completion_tokens,
-            cost_usd=round(progress.cost_usd, 6),
-            seconds=elapsed,
+            return self._failed(repo, exc, progress, bound, started)
+        if isinstance(prepared, PreparedRequest):
+            return prepared
+        return self._done(repo, prepared, progress, started, bound)
+
+    async def run(self, prepared: PreparedRequest, *, started: float | None = None) -> RepoResult:
+        started = time.monotonic() if started is None else started
+        bound = log.bind(
+            repo=prepared.repo.path_with_namespace, project_id=prepared.repo.project_id
         )
-        return self._result(repo, outcome, progress, started)
+        try:
+            result = await self._llm.complete(prepared.system, prepared.user)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return self._failed(prepared.repo, exc, _Progress(sha=prepared.sha), bound, started)
+        return await self.finalize(prepared, result, started=started)
+
+    async def finalize(
+        self, prepared: PreparedRequest, result: LLMResult, *, started: float | None = None
+    ) -> RepoResult:
+        started = time.monotonic() if started is None else started
+        progress = _Progress(sha=prepared.sha)
+        progress.add(result)
+        bound = log.bind(
+            repo=prepared.repo.path_with_namespace, project_id=prepared.repo.project_id
+        )
+        try:
+            outcome = await self._finalize(prepared, result, progress, bound)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return self._failed(prepared.repo, exc, progress, bound, started)
+        return self._done(prepared.repo, outcome, progress, started, bound)
+
+    def request_body(self, prepared: PreparedRequest, *, for_batch: bool) -> dict[str, Any]:
+        return build_body(self._settings.llm, prepared.system, prepared.user, for_batch=for_batch)
+
+    def rebuild(self, job: PendingJob) -> PreparedRequest:
+        return PreparedRequest(
+            repo=job.repo,
+            mode=Outcome(job.mode),
+            sha=job.sha,
+            from_sha=job.from_sha,
+            system="",
+            user="",
+            languages=job.languages,
+            skill_hash=job.skill_hash,
+            model_hash=job.model_hash,
+        )
+
+    def stale_reason(self, prepared: PreparedRequest) -> str | None:
+        current = self._store.get(prepared.repo.project_id)
+        if (
+            current is not None
+            and current.last_sha == prepared.sha
+            and current.last_status in OK_STATUSES
+        ):
+            return "already published"
+        if (current.last_sha if current else None) != prepared.from_sha:
+            return "repo state changed since submit"
+        if prepared.skill_hash != self._skill.hash:
+            return "skill changed"
+        if prepared.model_hash != self._llm.fingerprint():
+            return "model changed"
+        return None
 
     def _result(
         self,
@@ -175,6 +252,38 @@ class Pipeline:
             duration_s=round(time.monotonic() - started, 2),
         )
 
+    def _done(
+        self,
+        repo: Repo,
+        outcome: Outcome,
+        progress: _Progress,
+        started: float,
+        bound: Any,
+    ) -> RepoResult:
+        bound.info(
+            "repo_done",
+            outcome=outcome.value,
+            sha=(progress.sha or "")[:12],
+            prompt_tokens=progress.prompt_tokens,
+            completion_tokens=progress.completion_tokens,
+            cost_usd=round(progress.cost_usd, 6),
+            seconds=round(time.monotonic() - started, 2),
+        )
+        return self._result(repo, outcome, progress, started)
+
+    def _failed(
+        self,
+        repo: Repo,
+        exc: Exception,
+        progress: _Progress,
+        bound: Any,
+        started: float,
+    ) -> RepoResult:
+        message = f"{type(exc).__name__}: {exc}"[:MAX_ERROR_CHARS]
+        bound.error("repo_failed", error=message, exc_info=not isinstance(exc, VyasaError))
+        self._record_error(repo, message, progress, bound)
+        return self._result(repo, Outcome.ERROR, progress, started, message)
+
     def _record_error(self, repo: Repo, message: str, progress: _Progress, bound: Any) -> None:
         try:
             base = self._store.get(repo.project_id) or _blank_state(repo)
@@ -188,7 +297,9 @@ class Pipeline:
         except Exception as exc:
             bound.error("state_save_failed", error=str(exc))
 
-    async def _ingest(self, repo: Repo, progress: _Progress, bound: Any) -> Outcome:
+    async def _prepare(
+        self, repo: Repo, progress: _Progress, bound: Any
+    ) -> Outcome | PreparedRequest:
         head = await self._gitlab.get_head_commit(repo)
         if head is None or not head.get("id"):
             bound.info("repo_skipped", reason="no default branch or commits")
@@ -224,9 +335,7 @@ class Pipeline:
         workdir = self._settings.state.work_dir / f"{repo.project_id}-{sha[:12]}"
         remove_tree(workdir)
         try:
-            return await self._checkout_and_ingest(
-                repo, head, sha, state, changes, progress, workdir, bound
-            )
+            return await self._build(repo, head, sha, state, changes, workdir, bound)
         finally:
             remove_tree(workdir)
 
@@ -273,17 +382,16 @@ class Pipeline:
         walk = walk_repo(root, self._ignore, self._settings.digest.max_file_bytes)
         return len(walk.entries)
 
-    async def _checkout_and_ingest(
+    async def _build(
         self,
         repo: Repo,
         head: dict[str, Any],
         sha: str,
         state: RepoState | None,
         changes: ChangeSet | None,
-        progress: _Progress,
         workdir: Path,
         bound: Any,
-    ) -> Outcome:
+    ) -> PreparedRequest:
         settings = self._settings
         started = time.monotonic()
         await clone_repo(repo, workdir, settings.gitlab, self._ignore, sha=sha)
@@ -335,9 +443,32 @@ class Pipeline:
             files=digest.files_included,
             truncated=digest.truncated,
         )
+        return PreparedRequest(
+            repo=repo,
+            mode=mode,
+            sha=sha,
+            from_sha=state.last_sha if state else None,
+            system=system,
+            user=user,
+            languages=languages,
+            skill_hash=self._skill.hash,
+            model_hash=self._llm.fingerprint(),
+            digest_tokens=digest.token_count,
+            digest_files=digest.files_included,
+            digest_truncated=digest.truncated,
+        )
 
-        result = await self._llm.complete(system, user)
-        progress.add(result)
+    async def _finalize(
+        self,
+        prepared: PreparedRequest,
+        result: LLMResult,
+        progress: _Progress,
+        bound: Any,
+    ) -> Outcome:
+        repo = prepared.repo
+        sha = prepared.sha
+        mode = prepared.mode
+        state = self._store.get(repo.project_id)
 
         if mode is Outcome.FULL:
             parsed = parse_sections(result.content)
@@ -359,7 +490,7 @@ class Pipeline:
             assert state is not None
             sections = merge_sections(state.sections, updates)
 
-        await self._publish(repo, state, sha, mode, sections, languages, progress, bound)
+        await self._publish(repo, state, sha, mode, sections, prepared.languages, progress, bound)
         return mode
 
     async def _publish(

@@ -1,5 +1,6 @@
 import os
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -7,9 +8,9 @@ import pytest
 
 from vyasa import cli
 from vyasa.health import heartbeat_path, touch_heartbeat
-from vyasa.models import RepoState
+from vyasa.models import Repo, RepoState
 from vyasa.processor.sections import SECTIONS
-from vyasa.state import RunStats, StateStore
+from vyasa.state import PendingJob, RunStats, StateStore
 
 
 def write_config(path: Path, data_dir: Path) -> Path:
@@ -187,3 +188,86 @@ def test_check_reports_missing_secrets(tmp_path: Path, capsys: Any) -> None:
     assert "[FAIL] llm key" in out
     assert "[FAIL] gitlab token" in out
     assert "[FAIL] openviking" in out
+
+
+def test_status_lists_pending_batch_jobs(tmp_path: Path, capsys: Any) -> None:
+    data = tmp_path / "data"
+    store = StateStore(data / "vyasa.db")
+    repo = Repo(
+        project_id=3,
+        path_with_namespace="grp/queued",
+        name="queued",
+        default_branch="main",
+        http_url_to_repo="https://gl.example.com/grp/queued.git",
+        web_url="https://gl.example.com/grp/queued",
+    )
+    submitted_at = (datetime.now(UTC) - timedelta(minutes=42)).isoformat()
+    store.save_pending(
+        PendingJob(
+            project_id=3,
+            batch_id="batch-9",
+            custom_id="3:abcdef1234567890",
+            mode="full",
+            sha="abcdef1234567890",
+            from_sha=None,
+            repo=repo,
+            request_body={},
+            previous_sections={},
+            languages={},
+            skill_hash="skill",
+            model_hash="model",
+            submitted_at=submitted_at,
+        )
+    )
+    store.close()
+    config = write_config(tmp_path / "config.yaml", data)
+
+    assert cli.main(["--config", str(config), "status"]) == cli.EXIT_OK
+
+    out = capsys.readouterr().out
+    assert "Pending batch jobs: 1" in out
+    assert "grp/queued batch=batch-9 mode=full sha=abcdef123456 age=42m" in out
+
+
+def test_check_reports_batch_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        f"state:\n  data_dir: {tmp_path / 'data'}\n"
+        "llm:\n  mode: batch\n  reasoning_style: openrouter\n"
+        "  batch:\n    min_requests: 3\n    provider_only: [Anthropic]\n",
+        encoding="utf-8",
+    )
+
+    async def ok_gitlab(settings: Any) -> tuple[bool, str]:
+        return True, "stub"
+
+    async def ok_openviking(settings: Any) -> tuple[bool, str]:
+        return True, "stub"
+
+    monkeypatch.setattr(cli, "_check_gitlab", ok_gitlab)
+    monkeypatch.setattr(cli, "_check_openviking", ok_openviking)
+
+    cli.main(["--config", str(config), "check"])
+
+    out = capsys.readouterr().out
+    assert "[ok] llm batch: min_requests=3" in out
+    assert "provider_only=Anthropic" in out
+    assert "[ok] gitlab: stub" in out
+
+
+def test_check_reports_sync_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    config = write_config(tmp_path / "config.yaml", tmp_path / "data")
+
+    async def ok(settings: Any) -> tuple[bool, str]:
+        return True, "stub"
+
+    monkeypatch.setattr(cli, "_check_gitlab", ok)
+    monkeypatch.setattr(cli, "_check_openviking", ok)
+
+    cli.main(["--config", str(config), "check"])
+
+    assert "[ok] llm mode: sync" in capsys.readouterr().out

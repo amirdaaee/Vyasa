@@ -4,7 +4,14 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -123,13 +130,33 @@ class DigestSettings(BaseModel):
     include_tests: bool = False
 
 
+class BatchSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    min_requests: int = Field(default=5, ge=1)
+    poll_interval: timedelta = timedelta(minutes=5)
+    max_wait: timedelta = timedelta(hours=26)
+    fallback: Literal["sync", "next_cycle"] = "sync"
+    max_batch_bytes: int = Field(default=150 * 1024 * 1024, gt=0, le=200 * 1024 * 1024)
+    provider_only: list[str] = []
+
+    @field_validator("poll_interval", "max_wait", mode="before")
+    @classmethod
+    def _parse_durations(cls, value: Any) -> Any:
+        return parse_duration(value)
+
+
 class LLMSettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     base_url: str = "https://openrouter.ai/api/v1"
     api_key_env: str = "LLM_API_KEY"
     model: str = "anthropic/claude-sonnet-4.5"
-    reasoning_effort: Literal["none", "low", "medium", "high"] = "low"
+    reasoning_effort: Literal[
+        "default", "none", "minimal", "low", "medium", "high", "xhigh", "max"
+    ] = "low"
+    reasoning_max_tokens: int | None = Field(default=None, gt=0)
+    reasoning_exclude: bool = True
     reasoning_style: Literal["openrouter", "openai"] = "openrouter"
     max_output_tokens: int = 8000
     temperature: float | None = 0.2
@@ -137,9 +164,30 @@ class LLMSettings(BaseModel):
     max_retries: int = 4
     extra_headers: dict[str, str] = {}
     extra_body: dict[str, Any] = {}
+    mode: Literal["sync", "batch"] = "sync"
+    batch: BatchSettings = Field(default_factory=BatchSettings)
 
     def api_key(self) -> str:
         return _read_secret(self.api_key_env, "LLM")
+
+    @model_validator(mode="after")
+    def _check_reasoning(self) -> "LLMSettings":
+        if self.reasoning_max_tokens is None:
+            return self
+        if self.reasoning_style != "openrouter":
+            raise ValueError("llm.reasoning_max_tokens requires llm.reasoning_style: openrouter")
+        if self.reasoning_max_tokens >= self.max_output_tokens:
+            raise ValueError(
+                "llm.reasoning_max_tokens must be lower than llm.max_output_tokens "
+                f"({self.reasoning_max_tokens} >= {self.max_output_tokens})"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_batch_mode(self) -> "LLMSettings":
+        if self.mode == "batch" and self.reasoning_style != "openrouter":
+            raise ValueError("llm.mode: batch requires llm.reasoning_style: openrouter")
+        return self
 
 
 class SkillSettings(BaseModel):

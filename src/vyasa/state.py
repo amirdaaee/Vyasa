@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from vyasa.models import RepoState
+from vyasa.models import Repo, RepoState
 
 _STATE_COLUMNS = [f.name for f in fields(RepoState)]
 
@@ -44,7 +44,44 @@ _MIGRATIONS = [
         cost_usd REAL NOT NULL DEFAULT 0
     );
     """,
+    """
+    CREATE TABLE pending_jobs (
+        project_id INTEGER PRIMARY KEY,
+        batch_id TEXT NOT NULL,
+        custom_id TEXT NOT NULL UNIQUE,
+        mode TEXT NOT NULL,
+        sha TEXT NOT NULL,
+        from_sha TEXT,
+        repo TEXT NOT NULL,
+        request_body TEXT NOT NULL,
+        previous_sections TEXT NOT NULL,
+        languages TEXT NOT NULL,
+        skill_hash TEXT NOT NULL,
+        model_hash TEXT NOT NULL,
+        submitted_at TEXT NOT NULL,
+        status TEXT NOT NULL
+    );
+    ALTER TABLE runs ADD COLUMN submitted INTEGER NOT NULL DEFAULT 0;
+    """,
 ]
+
+
+@dataclass(slots=True)
+class PendingJob:
+    project_id: int
+    batch_id: str
+    custom_id: str
+    mode: str
+    sha: str
+    from_sha: str | None
+    repo: Repo
+    request_body: dict[str, Any]
+    previous_sections: dict[str, str]
+    languages: dict[str, float]
+    skill_hash: str
+    model_hash: str
+    submitted_at: str
+    status: str = "submitted"
 
 
 @dataclass(slots=True)
@@ -55,6 +92,7 @@ class RunStats:
     no_changes: int = 0
     skipped: int = 0
     errors: int = 0
+    submitted: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cost_usd: float = 0.0
@@ -108,6 +146,51 @@ class StateStore:
         with self._lock:
             self._conn.execute("DELETE FROM repo_state WHERE project_id = ?", (project_id,))
 
+    def save_pending(self, job: PendingJob) -> None:
+        values = {
+            "project_id": job.project_id,
+            "batch_id": job.batch_id,
+            "custom_id": job.custom_id,
+            "mode": job.mode,
+            "sha": job.sha,
+            "from_sha": job.from_sha,
+            "repo": json.dumps(asdict(job.repo)),
+            "request_body": json.dumps(job.request_body),
+            "previous_sections": json.dumps(job.previous_sections),
+            "languages": json.dumps(job.languages),
+            "skill_hash": job.skill_hash,
+            "model_hash": job.model_hash,
+            "submitted_at": job.submitted_at,
+            "status": job.status,
+        }
+        columns = ", ".join(values)
+        placeholders = ", ".join("?" for _ in values)
+        updates = ", ".join(f"{c} = excluded.{c}" for c in values if c != "project_id")
+        sql = (
+            f"INSERT INTO pending_jobs ({columns}) VALUES ({placeholders}) "
+            f"ON CONFLICT(project_id) DO UPDATE SET {updates}"
+        )
+        with self._lock:
+            self._conn.execute(sql, list(values.values()))
+
+    def get_pending(self, project_id: int) -> PendingJob | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM pending_jobs WHERE project_id = ?", (project_id,)
+            ).fetchone()
+        return _pending_from_row(row) if row is not None else None
+
+    def pending_batches(self) -> list[PendingJob]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM pending_jobs ORDER BY submitted_at, project_id"
+            ).fetchall()
+        return [_pending_from_row(row) for row in rows]
+
+    def delete_pending(self, project_id: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM pending_jobs WHERE project_id = ?", (project_id,))
+
     def start_run(self) -> int:
         with self._lock:
             cursor = self._conn.execute("INSERT INTO runs (started_at) VALUES (?)", (_now(),))
@@ -141,3 +224,23 @@ def _state_from_row(row: sqlite3.Row) -> RepoState:
     data = dict(row)
     data["sections"] = json.loads(data["sections"])
     return RepoState(**data)
+
+
+def _pending_from_row(row: sqlite3.Row) -> PendingJob:
+    data = dict(row)
+    return PendingJob(
+        project_id=data["project_id"],
+        batch_id=data["batch_id"],
+        custom_id=data["custom_id"],
+        mode=data["mode"],
+        sha=data["sha"],
+        from_sha=data["from_sha"],
+        repo=Repo(**json.loads(data["repo"])),
+        request_body=json.loads(data["request_body"]),
+        previous_sections=json.loads(data["previous_sections"]),
+        languages=json.loads(data["languages"]),
+        skill_hash=data["skill_hash"],
+        model_hash=data["model_hash"],
+        submitted_at=data["submitted_at"],
+        status=data["status"],
+    )

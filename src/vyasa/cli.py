@@ -5,6 +5,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Coroutine
+from datetime import UTC, datetime
 from typing import Any
 
 from vyasa.config import Settings
@@ -90,6 +91,7 @@ def _cmd_status(settings: Settings) -> int:
     try:
         runs = store.last_runs(RECENT_RUNS)
         states = store.all()
+        pending = store.pending_batches()
     finally:
         store.close()
 
@@ -109,6 +111,15 @@ def _cmd_status(settings: Settings) -> int:
     for status, count in sorted(counts.items()):
         print(f"  {status}: {count}")
     print(f"Total LLM cost: ${sum(state.total_cost_usd for state in states):.4f}")
+
+    print(f"Pending batch jobs: {len(pending)}")
+    now = datetime.now(UTC)
+    for job in pending:
+        age = now - datetime.fromisoformat(job.submitted_at)
+        print(
+            f"  {job.repo.path_with_namespace} batch={job.batch_id} mode={job.mode} "
+            f"sha={job.sha[:12]} age={int(age.total_seconds() // 60)}m"
+        )
 
     for state in states:
         if state.last_status == "error":
@@ -179,6 +190,19 @@ def _cmd_check(settings: Settings) -> int:
             results.append(_report(name, True, "set"))
         except ConfigError as exc:
             results.append(_report(name, False, str(exc)))
+
+    llm = settings.llm
+    if llm.mode == "batch":
+        cfg = llm.batch
+        providers = ",".join(cfg.provider_only) or "-"
+        detail = (
+            f"min_requests={cfg.min_requests} poll_interval={cfg.poll_interval} "
+            f"max_wait={cfg.max_wait} fallback={cfg.fallback} "
+            f"max_batch_bytes={cfg.max_batch_bytes} provider_only={providers}"
+        )
+        results.append(_report("llm batch", True, detail))
+    else:
+        results.append(_report("llm mode", True, "sync"))
 
     results.append(_check_step("gitlab", lambda: _check_gitlab(settings)))
     results.append(_check_step("openviking", lambda: _check_openviking(settings)))

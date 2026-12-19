@@ -64,9 +64,19 @@ llm:
   # Env var holding the API key.
   api_key_env: LLM_API_KEY
   model: anthropic/claude-sonnet-4.5
-  # none omits the reasoning field entirely (provider default); low | medium | high set it.
+  # default: omit the reasoning field (model default). none | minimal | low | medium | high |
+  # xhigh | max set the effort. "none" is rejected by models that always reason.
+  # Effort is a share of max_output_tokens (high ~80%, medium ~50%, low ~20%), and reasoning
+  # tokens are billed and count against that limit. Raise max_output_tokens if reasoning
+  # consumes it (the run then fails with an explicit error instead of empty output).
   reasoning_effort: low
+  # Token budget for reasoning (openrouter style only). Takes precedence over
+  # reasoning_effort; must be lower than max_output_tokens. Not every model supports it.
+  reasoning_max_tokens: null
+  # openrouter style only: model reasons but its reasoning text is not returned. Still billed.
+  reasoning_exclude: true
   # openrouter: {"reasoning": {"effort": ...}}  |  openai: {"reasoning_effort": ...}
+  # Some OpenAI-compatible servers reject values other than low/medium/high.
   reasoning_style: openrouter
   max_output_tokens: 8000
   # Set to null to omit the temperature parameter (some reasoning models require it).
@@ -79,6 +89,27 @@ llm:
     X-Title: Vyasa
   # Merged into the JSON request body as-is.
   extra_body: {}
+  # sync: one request per repo, as it is processed.
+  # batch: OpenRouter Batch API, about 50% cheaper, results within hours. Requires
+  #   reasoning_style: openrouter and a batch-capable model. Private code is kept by
+  #   OpenRouter for 30 days and is not covered by zero data retention (ZDR).
+  mode: sync
+  batch:
+    # Below this many pending repos, run them synchronously instead of batching.
+    min_requests: 5
+    # How often to check submitted batches for results.
+    poll_interval: 5m
+    # Cancel a batch still running after this long, then fall back. Providers that do not
+    # support cancel may keep running and be billed; the batch is deleted and ignored.
+    max_wait: 26h
+    # What happens to a repo whose batch request failed or expired:
+    #   sync: summarize it now, one request at a time.
+    #   next_cycle: leave it for the next scheduled cycle.
+    fallback: sync
+    # Batches are split above this size. Hard limit is 200MB.
+    max_batch_bytes: 157286400
+    # Restrict batch routing to these upstream providers (empty = any). Example: [Anthropic]
+    provider_only: []
 
 skill:
   # null: use the bundled skill. Otherwise a directory with SKILL.md (full ingest) and

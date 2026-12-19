@@ -72,7 +72,7 @@ async def test_openrouter_low_body_shape() -> None:
     assert body["max_tokens"] == 777
     assert body["temperature"] == 0.1
     assert body["stream"] is False
-    assert body["reasoning"] == {"effort": "low"}
+    assert body["reasoning"] == {"effort": "low", "exclude": True}
     assert "reasoning_effort" not in body
     assert body["usage"] == {"include": True}
     assert request.headers["authorization"] == "Bearer sk-test-secret"
@@ -80,14 +80,14 @@ async def test_openrouter_low_body_shape() -> None:
     assert request.headers["x-title"] == "Vyasa"
 
 
-async def test_openrouter_none_omits_reasoning() -> None:
+async def test_openrouter_none_sends_effort_none() -> None:
     with respx.mock() as router:
         router.post(URL).mock(return_value=httpx.Response(200, json=ok_body()))
         async with LLMClient(make_settings(reasoning_effort="none")) as client:
             await client.complete("S", "U")
         body = json.loads(router.calls.last.request.content)
 
-    assert "reasoning" not in body
+    assert body["reasoning"] == {"effort": "none", "exclude": True}
     assert "reasoning_effort" not in body
 
 
@@ -107,7 +107,7 @@ async def test_openai_style_uses_reasoning_effort_and_no_openrouter_extras() -> 
     assert "x-title" not in request.headers
 
 
-async def test_openai_style_none_omits_reasoning_effort() -> None:
+async def test_openai_style_sends_none_as_is() -> None:
     with respx.mock() as router:
         router.post(URL).mock(return_value=httpx.Response(200, json=ok_body()))
         settings = make_settings(reasoning_style="openai", reasoning_effort="none")
@@ -115,7 +115,7 @@ async def test_openai_style_none_omits_reasoning_effort() -> None:
             await client.complete("S", "U")
         body = json.loads(router.calls.last.request.content)
 
-    assert "reasoning_effort" not in body
+    assert body["reasoning_effort"] == "none"
     assert "reasoning" not in body
 
 
@@ -178,7 +178,7 @@ async def test_extra_body_deep_merges_last() -> None:
     assert body["usage"] == {"include": True, "foo": 1}
     assert body["max_tokens"] == 5
     assert body["provider"] == {"order": ["Azure"]}
-    assert body["reasoning"] == {"effort": "low"}
+    assert body["reasoning"] == {"effort": "low", "exclude": True}
 
 
 async def test_extra_headers_override_defaults() -> None:
@@ -439,3 +439,135 @@ async def test_injected_http_client_is_not_closed() -> None:
 
     assert not http.is_closed
     await http.aclose()
+
+
+@pytest.mark.parametrize("effort", ["minimal", "low", "medium", "high", "xhigh", "max", "none"])
+async def test_openrouter_sends_every_effort_value(effort: str) -> None:
+    with respx.mock() as router:
+        router.post(URL).mock(return_value=httpx.Response(200, json=ok_body()))
+        async with LLMClient(make_settings(reasoning_effort=effort)) as client:
+            await client.complete("S", "U")
+        body = json.loads(router.calls.last.request.content)
+
+    assert body["reasoning"] == {"effort": effort, "exclude": True}
+
+
+async def test_default_effort_omits_reasoning_object() -> None:
+    with respx.mock() as router:
+        router.post(URL).mock(return_value=httpx.Response(200, json=ok_body()))
+        async with LLMClient(make_settings(reasoning_effort="default")) as client:
+            await client.complete("S", "U")
+        body = json.loads(router.calls.last.request.content)
+
+    assert "reasoning" not in body
+    assert "reasoning_effort" not in body
+
+
+async def test_exclude_false_is_not_sent() -> None:
+    with respx.mock() as router:
+        router.post(URL).mock(return_value=httpx.Response(200, json=ok_body()))
+        settings = make_settings(reasoning_effort="high", reasoning_exclude=False)
+        async with LLMClient(settings) as client:
+            await client.complete("S", "U")
+        body = json.loads(router.calls.last.request.content)
+
+    assert body["reasoning"] == {"effort": "high"}
+
+
+async def test_max_tokens_takes_precedence_over_effort() -> None:
+    with respx.mock() as router:
+        router.post(URL).mock(return_value=httpx.Response(200, json=ok_body()))
+        settings = make_settings(
+            reasoning_effort="high", reasoning_max_tokens=500, max_output_tokens=1000
+        )
+        async with LLMClient(settings) as client:
+            await client.complete("S", "U")
+        body = json.loads(router.calls.last.request.content)
+
+    assert body["reasoning"] == {"max_tokens": 500, "exclude": True}
+
+
+async def test_max_tokens_with_default_effort_sends_budget_only() -> None:
+    with respx.mock() as router:
+        router.post(URL).mock(return_value=httpx.Response(200, json=ok_body()))
+        settings = make_settings(
+            reasoning_effort="default", reasoning_max_tokens=500, max_output_tokens=1000
+        )
+        async with LLMClient(settings) as client:
+            await client.complete("S", "U")
+        body = json.loads(router.calls.last.request.content)
+
+    assert body["reasoning"] == {"max_tokens": 500, "exclude": True}
+
+
+async def test_max_tokens_and_explicit_effort_log_warning() -> None:
+    with capture_logs() as logs:
+        LLMClient(
+            make_settings(reasoning_effort="high", reasoning_max_tokens=500, max_output_tokens=1000)
+        )
+
+    assert [e for e in logs if e["event"] == "reasoning_effort_ignored"]
+
+
+def test_openai_style_default_omits_reasoning_effort() -> None:
+    body = llm_module.build_body(
+        make_settings(reasoning_style="openai", reasoning_effort="default"), "S", "U"
+    )
+
+    assert "reasoning_effort" not in body
+    assert "reasoning" not in body
+
+
+def test_batch_body_has_no_stream_key() -> None:
+    settings = make_settings()
+    assert "stream" in llm_module.build_body(settings, "S", "U")
+    assert "stream" not in llm_module.build_body(settings, "S", "U", for_batch=True)
+
+
+def test_fingerprint_changes_for_reasoning_fields() -> None:
+    base = LLMClient(make_settings()).fingerprint()
+
+    assert base != LLMClient(make_settings(reasoning_effort="xhigh")).fingerprint()
+    assert base != LLMClient(make_settings(reasoning_effort="default")).fingerprint()
+    assert base != LLMClient(make_settings(reasoning_exclude=False)).fingerprint()
+    assert (
+        base
+        != LLMClient(make_settings(reasoning_max_tokens=100, max_output_tokens=1000)).fingerprint()
+    )
+
+
+async def test_length_with_empty_content_raises_actionable_error() -> None:
+    body = ok_body("")
+    body["choices"][0]["finish_reason"] = "length"
+    body["usage"] = {
+        "prompt_tokens": 10,
+        "completion_tokens": 300,
+        "completion_tokens_details": {"reasoning_tokens": 299},
+    }
+    with respx.mock() as router:
+        router.post(URL).mock(return_value=httpx.Response(200, json=body))
+        async with LLMClient(make_settings(max_output_tokens=300)) as client:
+            with pytest.raises(LLMError, match="reasoning_tokens=299") as info:
+                await client.complete("S", "U")
+
+    assert "llm.reasoning_effort" in str(info.value)
+
+
+async def test_length_logs_completion_reasoning_and_visible_tokens() -> None:
+    body = ok_body("partial")
+    body["choices"][0]["finish_reason"] = "length"
+    body["usage"] = {
+        "prompt_tokens": 10,
+        "completion_tokens": 302,
+        "completion_tokens_details": {"reasoning_tokens": 301},
+    }
+    with respx.mock() as router:
+        router.post(URL).mock(return_value=httpx.Response(200, json=body))
+        async with LLMClient(make_settings(max_output_tokens=300)) as client:
+            with capture_logs() as logs:
+                await client.complete("S", "U")
+
+    entry = next(e for e in logs if e["event"] == "llm_output_truncated")
+    assert entry["completion_tokens"] == 302
+    assert entry["reasoning_tokens"] == 301
+    assert entry["visible_tokens"] == 1

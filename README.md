@@ -131,7 +131,16 @@ example `VYASA_LLM__MODEL=openai/gpt-4o`. Unknown keys are rejected.
 | `llm.base_url` | `https://openrouter.ai/api/v1` | OpenAI-compatible endpoint |
 | `llm.api_key_env` | `LLM_API_KEY` | Env var with the API key |
 | `llm.model` | `anthropic/claude-sonnet-4.5` | Model identifier |
-| `llm.reasoning_effort` | `low` | `none` omits the field; `low`, `medium`, `high` set it |
+| `llm.reasoning_effort` | `low` | `default` omits the field; `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` set it |
+| `llm.reasoning_max_tokens` | `null` | Reasoning token budget (openrouter style); overrides effort, must be below `max_output_tokens` |
+| `llm.reasoning_exclude` | `true` | Hide reasoning text from the response (openrouter style; still billed) |
+| `llm.mode` | `sync` | `sync` runs one request per repo; `batch` uses the OpenRouter Batch API (see below) |
+| `llm.batch.min_requests` | `5` | Fewer pending repos than this run synchronously |
+| `llm.batch.poll_interval` | `5m` | How often submitted batches are checked for results |
+| `llm.batch.max_wait` | `26h` | Batches still running after this are cancelled (or deleted) and fall back |
+| `llm.batch.fallback` | `sync` | `sync` or `next_cycle` for repos whose batch request failed or expired |
+| `llm.batch.max_batch_bytes` | `150MB` | Batch size before splitting (hard limit 200MB) |
+| `llm.batch.provider_only` | `[]` | Restrict batch routing to these upstream providers |
 | `llm.reasoning_style` | `openrouter` | `openrouter` or `openai` request shape |
 | `llm.max_output_tokens` | `8000` | Output token cap |
 | `llm.temperature` | `0.2` | `null` omits the parameter |
@@ -157,6 +166,61 @@ example `VYASA_LLM__MODEL=openai/gpt-4o`. Unknown keys are rejected.
 | `state.data_dir` | `/data` | SQLite database and work directory |
 | `logging.level` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
 | `logging.json` | `true` | JSON lines, or console output when false |
+
+## Reasoning and output budget
+
+Reasoning models spend part of `llm.max_output_tokens` on hidden reasoning before writing
+the answer. Effort sets that share: `high` about 80%, `medium` about 50%, `low` about 20%
+of the limit. Reasoning tokens are billed at output rates.
+
+- If reasoning uses the whole budget, the reply is cut off with no visible content. Vyasa
+  logs `completion_tokens`, `reasoning_tokens` and visible tokens, then fails the repo with
+  an error that names the fix: raise `llm.max_output_tokens`, or lower
+  `llm.reasoning_effort` or `llm.reasoning_max_tokens`.
+- `llm.reasoning_max_tokens` caps reasoning directly (Anthropic, Gemini and some Qwen
+  models). When set, it replaces `reasoning_effort` and must be lower than
+  `max_output_tokens`. It requires `reasoning_style: openrouter`.
+- `reasoning_effort: none` is rejected by models that always reason (mandatory reasoning).
+  Check a model's `reasoning.mandatory` flag on `GET /api/v1/models` before using it.
+- `reasoning_exclude: true` (openrouter style) keeps reasoning text out of the response.
+  It does not reduce cost.
+- `reasoning_effort: default` sends no reasoning field, so the model's own default applies.
+
+Changing any of these values changes the model fingerprint and triggers a full re-summary.
+
+## Batch mode (OpenRouter Batch API)
+
+`llm.mode: batch` sends the repo summaries of one cycle as a single OpenRouter batch
+instead of one request each.
+
+- **When to use:** many repos and no need for same-hour results. Set it on a schedule
+  where a summary arriving hours later is fine.
+- **Cost:** batch requests are billed at about 50% of the standard price. The actual
+  charge for each batch is logged as `batch_collected` with `cost_usd`.
+- **Latency:** results arrive when the provider finishes, typically within hours and at
+  most 24 hours. A repo summary can therefore appear one or more cycles later than in sync
+  mode. `llm.batch.max_wait` (26h by default) cancels a stuck batch.
+- **Privacy:** OpenRouter keeps batch inputs and results for 30 days. Batch requests
+  cannot use zero data retention (ZDR). Do not use batch mode for private code unless that
+  retention is acceptable.
+- **Models:** only models with batch pricing and support work. Check the model page on
+  openrouter.ai for batch rates. Batch mode needs `llm.reasoning_style: openrouter`.
+- **Flow:** each cycle prepares every changed repo (clone and digest), skips repos with a
+  batch still pending, and submits the rest. Fewer than `min_requests` repos run
+  synchronously. A separate poll loop checks pending batches every `poll_interval`,
+  finalizes each result that still matches the repo state, model and skill, and falls back
+  per `llm.batch.fallback` when a request failed or the batch expired. Pending jobs live in
+  `vyasa.db`, so a restart does not lose them. `vyasa status` lists them.
+- **Limits:** batches are split above `llm.batch.max_batch_bytes`, and again if OpenRouter
+  rejects a batch as too large. When the account lacks credit (HTTP 402), no batch is
+  created and no sync fallback runs. The error is logged once per cycle, the repos are
+  counted as errors, and they are retried on the next cycle.
+- **Removed repos:** when discovery completes, pending jobs for repos that are no longer
+  discovered (deleted, archived, or filtered out) are dropped. Their late results are
+  never published.
+- **Timeouts:** a batch still running after `llm.batch.max_wait` is cancelled. Providers
+  that do not support cancel keep running and may still be billed. Vyasa deletes the batch
+  and ignores its results in that case, and logs `batch_may_still_bill`.
 
 ## Custom skill
 
@@ -251,7 +315,7 @@ full re-summary of every repository on the next run.
 - Keep `incremental.enabled: true`; most cycles only pay for changed repositories.
 - Lower `digest.input_token_budget` for large monorepos, or add generated and vendored paths
   to `ignore.extra_patterns`.
-- Use a cheaper `llm.model` for the first pass and keep `reasoning_effort: none` or `low`.
+- Use a cheaper `llm.model` for the first pass and keep `reasoning_effort: low` or `minimal`.
 - Leave `incremental.feed_previous_on_full` false to avoid re-sending summaries on full runs.
 - Watch `vyasa status`, which reports tokens and cost per run and in total.
 

@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from vyasa.models import RepoState
-from vyasa.state import RunStats, StateStore
+from vyasa.models import Repo, RepoState
+from vyasa.state import _MIGRATIONS, PendingJob, RunStats, StateStore
 
 
 def make_state(project_id: int, **overrides: object) -> RepoState:
@@ -43,7 +43,7 @@ def test_creates_parent_dirs_and_wal_mode(tmp_path: Path) -> None:
     try:
         assert db.is_file()
         assert s._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-        assert s._conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert s._conn.execute("PRAGMA user_version").fetchone()[0] == 2
     finally:
         s.close()
 
@@ -147,7 +147,7 @@ def test_reopen_persists_and_does_not_remigrate(tmp_path: Path) -> None:
         assert loaded is not None
         assert loaded.sections["overview"] == "Hello"
         assert second.last_runs()[0]["id"] == run_id
-        assert second._conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert second._conn.execute("PRAGMA user_version").fetchone()[0] == 2
     finally:
         second.close()
 
@@ -192,3 +192,75 @@ def test_closed_store_rejects_use(tmp_path: Path) -> None:
     s.close()
     with pytest.raises(sqlite3.ProgrammingError):
         s.get(1)
+
+
+def make_pending(project_id: int, **overrides: object) -> PendingJob:
+    values: dict[str, object] = {
+        "project_id": project_id,
+        "batch_id": "batch-1",
+        "custom_id": f"{project_id}:abc123",
+        "mode": "full",
+        "sha": "abc123",
+        "from_sha": None,
+        "repo": Repo(
+            project_id=project_id,
+            path_with_namespace=f"team/repo-{project_id}",
+            name=f"repo-{project_id}",
+            default_branch="main",
+            http_url_to_repo="https://gitlab.test/team/repo.git",
+            web_url="https://gitlab.test/team/repo",
+        ),
+        "request_body": {"model": "m", "messages": []},
+        "previous_sections": {"overview": "Hi"},
+        "languages": {"Python": 90.0},
+        "skill_hash": "skill",
+        "model_hash": "model",
+        "submitted_at": "2026-01-01T00:00:00+00:00",
+    }
+    values.update(overrides)
+    return PendingJob(**values)  # type: ignore[arg-type]
+
+
+def test_v1_database_upgrades_and_keeps_data(tmp_path: Path) -> None:
+    db = tmp_path / "vyasa.db"
+    raw = sqlite3.connect(db)
+    raw.executescript(_MIGRATIONS[0])
+    raw.execute("PRAGMA user_version = 1")
+    raw.execute(
+        "INSERT INTO repo_state (project_id, path_with_namespace, sections) VALUES (?, ?, ?)",
+        (7, "team/old", "{}"),
+    )
+    raw.commit()
+    raw.close()
+
+    s = StateStore(db)
+    try:
+        assert s._conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert s.get(7) is not None
+        assert s.pending_batches() == []
+        run_id = s.start_run()
+        s.finish_run(run_id, RunStats(submitted=3))
+        assert s.last_runs()[0]["submitted"] == 3
+    finally:
+        s.close()
+
+
+def test_pending_job_roundtrip_and_delete(store: StateStore) -> None:
+    job = make_pending(1)
+    store.save_pending(job)
+
+    assert store.get_pending(1) == job
+    assert store.pending_batches() == [job]
+
+    store.save_pending(make_pending(2, submitted_at="2025-12-31T00:00:00+00:00"))
+    assert [j.project_id for j in store.pending_batches()] == [2, 1]
+
+    store.delete_pending(1)
+    assert store.get_pending(1) is None
+    assert [j.project_id for j in store.pending_batches()] == [2]
+
+
+def test_pending_custom_id_is_unique(store: StateStore) -> None:
+    store.save_pending(make_pending(1))
+    with pytest.raises(sqlite3.IntegrityError):
+        store.save_pending(make_pending(2, custom_id="1:abc123"))
